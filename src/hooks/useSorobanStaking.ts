@@ -49,41 +49,6 @@ export interface UseSorobanStakingReturn {
   balance: number | null;
 }
 
-/** Log a failed staking operation to Sentry for traceability. */
-async function logFailure(optimisticTxId: string, action: StakingAction, reason: string) {
-  if (typeof process !== 'undefined' && process.env.NEXT_PUBLIC_SENTRY_DSN) {
-    try {
-      // @sentry/nextjs is an optional runtime dependency; the @vite-ignore
-      // keeps the bundler from trying to resolve it at build/test time.
-      const sentryModule = '@sentry/nextjs';
-      const { captureEvent } = await import(/* @vite-ignore */ sentryModule);
-      captureEvent({
-        message: 'Optimistic staking transaction failed',
-        level: 'error',
-        tags: { action },
-        extra: { optimisticTxId, action, reason },
-      });
-    } catch {
-      console.warn('[Sentry] staking failure', { optimisticTxId, action, reason });
-    }
-  } else {
-    console.info('[Sentry audit] staking failure', { optimisticTxId, action, reason });
-  }
-}
-
-/** Poll the RPC until the transaction confirms, or reject after the finality budget. */
-async function awaitConfirmation(txHash: string): Promise<void> {
-  const deadline = Date.now() + CONFIRM_TIMEOUT_MS;
-  for (;;) {
-    const result = await getTransactionStatus(txHash);
-    if (result?.status === 'confirmed') return;
-    if (Date.now() >= deadline) {
-      throw new StakingSubmitError('Confirmation timed out', 'timeout');
-    }
-    await new Promise((r) => setTimeout(r, CONFIRM_POLL_INTERVAL_MS));
-  }
-}
-
 export function useSorobanStaking(onToast?: Toast): UseSorobanStakingReturn {
   const { activeAccount } = useWallet();
   const source = activeAccount?.publicKey;
@@ -115,29 +80,14 @@ export function useSorobanStaking(onToast?: Toast): UseSorobanStakingReturn {
         // (c) Submit and (d) record the optimisticTxId -> realTxHash mapping.
         const { transactionHash } = await staking.submit(action, { amount, source });
         attachHash(optimisticTxId, transactionHash);
-
-        // Listen for finality.
-        await awaitConfirmation(transactionHash);
-
-        confirm(optimisticTxId);
-        onToast?.(`${labelFor(action)} confirmed`, 'success');
-        setTimeout(() => removePending(optimisticTxId), SETTLED_REMOVAL_DELAY_MS);
-      } catch (err: unknown) {
-        const reason =
-          err instanceof StakingSubmitError
-            ? err.message
-            : err instanceof Error
-              ? err.message
-              : 'Unknown error';
-        // Roll the balance back and surface the failure.
-        fail(optimisticTxId, reason);
-        onToast?.(`${labelFor(action)} failed: ${reason}`, 'error');
-        void logFailure(optimisticTxId, action, reason);
-        setTimeout(() => removePending(optimisticTxId), SETTLED_REMOVAL_DELAY_MS);
-      }
-    },
-    [source, beginOptimistic, attachHash, confirm, fail, removePending, onToast]
-  );
+      confirm(optimisticTxId);
+      onToast?.('Transaction confirmed', 'success');
+    } catch (err) {
+      const reason = err instanceof StakingSubmitError ? err.message : 'Staking failed';
+      fail(optimisticTxId, reason);
+      onToast?.(reason, 'error');
+    }
+  }, [source, beginOptimistic, attachHash, confirm, fail, removePending, onToast]);
 
   const retry = useCallback(
     async (optimisticTxId: string): Promise<void> => {
